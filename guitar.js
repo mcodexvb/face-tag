@@ -9,7 +9,7 @@
   var CDN_MODELS = 'https://cdn.jsdelivr.net/npm/@vladmandic/human-models@3.0.4/models/';
   var MODELS = location.protocol === 'file:' ? CDN_MODELS : './models/';
   var Q = new URLSearchParams(location.search), FORCE_BACKEND = Q.get('backend'), WASM_PATH = Q.get('wasm');   // for testing
-  var MP_PATH = 'lib/mediapipe-hands/', VERSION = '9';
+  var MP_PATH = 'lib/mediapipe-hands/', VERSION = '10';
 
   var DEFAULTS = { mode: 'strings', tone: 'acoustic', scale: 'minpent', key: 9, names: 'western', chords: 'pop',
                    snap: true, skeleton: true, reverb: true, lefty: false, quality: 'full', keys: 'piano', octave: 48, sustain: false };
@@ -55,7 +55,7 @@
   var hands = [], handSeq = 0;
   var strings = [], live = null, holdDel = null, strSeq = 0;
   var strum = [], chordIdx = 0, zones = [];
-  var particles = [], labels = [];
+  var particles = [], labels = [], ripples = [], fx = { strum: [], chord: 0, rock: 0, damp: [], snap: [] }, grab = null, lastPluck = null, prevTone = null, vibCents = 0;
   var pointers = {}, plive = null;
   var fps = 0, lastDet = 0, testHold = false;
   var stats = { plays: 0, plucks: 0, made: 0 };
@@ -90,19 +90,25 @@
   }
 
   /* ================= sound: Karplus-Strong plucked string ================= */
-  var ac = null, toneIn, shaper, lp, body, master, comp, wet, recDest, bufCache = {}, cacheKeys = [], voices = [];
+  var ac = null, toneIn, shaper, lp, body, body2, master, comp, wet, recDest, analyser, levelBuf, chorusG, bufCache = {}, cacheKeys = [], voices = [], level = 0;
   function initAudio() {
     if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
     var AC = window.AudioContext || window.webkitAudioContext; if (!AC) { toast('This browser has no Web Audio.'); return; }
     ac = new AC({ latencyHint: 'interactive' });
     toneIn = ac.createGain(); shaper = ac.createWaveShaper(); shaper.oversample = '2x';
-    body = ac.createBiquadFilter(); body.type = 'peaking'; body.frequency.value = 120; body.Q.value = 1.1;
+    body = ac.createBiquadFilter(); body.type = 'peaking'; body.frequency.value = 110; body.Q.value = 1.1;
+    body2 = ac.createBiquadFilter(); body2.type = 'peaking'; body2.frequency.value = 230; body2.Q.value = 1.6;   // the top plate's first mode: a wooden, boxy warmth
     lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 0.7;
     master = ac.createGain(); master.gain.value = 0.85;
     comp = ac.createDynamicsCompressor(); comp.threshold.value = -16; comp.knee.value = 10; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.25;
     var conv = ac.createConvolver(); conv.buffer = impulse(2.4); wet = ac.createGain();
-    toneIn.connect(shaper); shaper.connect(body); body.connect(lp); lp.connect(master);
-    master.connect(comp); master.connect(conv); conv.connect(wet); wet.connect(comp); comp.connect(ac.destination);
+    toneIn.connect(shaper); shaper.connect(body); body.connect(body2); body2.connect(lp); lp.connect(master);
+    // a light chorus (a slowly swaying 12 ms delay) widens acoustic and harp like a second microphone
+    var chD = ac.createDelay(0.05), chL = ac.createOscillator(), chA = ac.createGain(); chorusG = ac.createGain();
+    chD.delayTime.value = 0.012; chL.frequency.value = 0.55; chA.gain.value = 0.0022; chL.connect(chA); chA.connect(chD.delayTime); chL.start();
+    lp.connect(chD); chD.connect(chorusG); chorusG.connect(master);
+    analyser = ac.createAnalyser(); analyser.fftSize = 512; levelBuf = new Float32Array(analyser.fftSize);
+    master.connect(comp); master.connect(conv); conv.connect(wet); wet.connect(comp); comp.connect(ac.destination); comp.connect(analyser);
     try { recDest = ac.createMediaStreamDestination(); comp.connect(recDest); } catch (e) { recDest = null; }
     applyTone();
     if (ac.state === 'suspended') ac.resume();
@@ -121,7 +127,8 @@
   function applyTone() {
     if (!ac) return; var T = TONES[S.tone];
     shaper.curve = T.drive ? driveCurve(T.drive) : null;
-    lp.frequency.value = T.lp; body.gain.value = T.body;
+    lp.frequency.value = T.lp; body.gain.value = T.body; body2.gain.value = T.body * 0.7;
+    chorusG.gain.value = T.drive > 3 ? 0 : 0.22;
     toneIn.gain.value = T.drive > 3 ? 0.55 : 1;
     wet.gain.value = S.reverb ? (S.tone === 'electric' ? 0.16 : 0.24) : 0;
   }
@@ -155,21 +162,40 @@
     bufCache[key] = b; cacheKeys.push(key); if (cacheKeys.length > 160) delete bufCache[cacheKeys.shift()];
     return b;
   }
-  function playNote(midi, vel, u, x, muted) {
-    if (!ac) return;
-    var src = ac.createBufferSource(), gn = ac.createGain(), now = ac.currentTime;
+  /* One note. opt.palm: palm-muted (short, dark, a thump); opt.pick: a pick's click at the attack.
+     Returns the voice, so a string can stop its own previous note when it is plucked again. */
+  function playNote(midi, vel, u, x, muted, opt) {
+    if (!ac) return null;
+    opt = opt || {};
+    var src = ac.createBufferSource(), gn = ac.createGain(), now = ac.currentTime, last = gn;
     src.buffer = ksBuffer(mtof(midi), u, vel);
     var level = (0.18 + 0.82 * vel * vel) * (midi > 76 ? 0.75 : 1);
     if (muted) { gn.gain.setValueAtTime(level * 0.5, now); gn.gain.exponentialRampToValueAtTime(0.001, now + 0.07); }
+    else if (opt.palm) { gn.gain.setValueAtTime(level * 1.1, now); gn.gain.setTargetAtTime(0.0001, now + 0.02, 0.07); }
     else gn.gain.value = level;
     src.connect(gn);
-    var dest = gn;
-    if (ac.createStereoPanner) { var p = ac.createStereoPanner(); p.pan.value = clamp((x / W) * 2 - 1, -1, 1) * 0.6; gn.connect(p); dest = p; }
-    dest.connect(toneIn); src.start(now); if (muted) src.stop(now + 0.09);
+    if (opt.palm) { var f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 650 + 900 * vel; f.Q.value = 0.9; gn.connect(f); last = f; }
+    var dest = last;
+    if (ac.createStereoPanner) { var p = ac.createStereoPanner(); p.pan.value = clamp((x / W) * 2 - 1, -1, 1) * 0.6; last.connect(p); dest = p; }
+    dest.connect(toneIn); src.start(now);
+    if (muted) src.stop(now + 0.09); else if (opt.palm) src.stop(now + 0.45);
+    if (opt.pick) noiseHit(toneIn, now, 'bandpass', 2800 + 1600 * vel, 1.1, 0.05 + 0.1 * vel, 0.014);           // the pick leaving the string
+    if (opt.palm) noiseHit(toneIn, now, 'lowpass', 260, 0.8, 0.12 + 0.18 * vel, 0.05);                         // the palm's thump
+    var v = { src: src, gn: gn, t0: now, midi: midi };
     voices.push(src); src.onended = function () { var k = voices.indexOf(src); if (k >= 0) voices.splice(k, 1); };
     while (voices.length > 28) { try { voices.shift().stop(); } catch (e) {} }
     stats.plays++;
+    return v;
   }
+  /* Stop a ringing note quickly but without a click (a finger touching the string). */
+  function stopVoice(v, tc) {
+    if (!v || !ac) return;
+    var t = ac.currentTime;
+    try { v.gn.gain.cancelScheduledValues(t); v.gn.gain.setValueAtTime(v.gn.gain.value, t); v.gn.gain.setTargetAtTime(0, t, tc || 0.012); v.src.stop(t + 10 * (tc || 0.012) + 0.02); } catch (e) {}
+  }
+  function damp(s, now, tc) { if (s.voice) { stopVoice(s.voice, tc || 0.04); s.voice = null; } s.vib = []; s.dampAt = now; }
+  /* The squeak of fingers sliding along wound strings when the chord changes. */
+  function squeak() { if (!ac) return; var t = ac.currentTime; noiseHit(toneIn, t, 'bandpass', 2300 + Math.random() * 1400, 6, 0.05, 0.09); noiseHit(toneIn, t + 0.03, 'bandpass', 3400, 8, 0.03, 0.06); }
 
   /* ================= hand tracking ================= */
   function LowPass() { this.y = null; }
@@ -246,7 +272,7 @@
     pairs.forEach(function (q) { if (usedH[q.hi] || usedD[q.di]) return; usedH[q.hi] = usedD[q.di] = true; updateHand(hands[q.hi], uniq[q.di], now); });
     uniq.forEach(function (d, di) {
       if (usedD[di]) return;
-      var beta = 5 / DIAG, h = { id: ++handSeq, filt: [], pts: null, prev: null, pinch: false, seen: now, releasedAt: 0, born: now, hits: 0 };
+      var beta = 5 / DIAG, h = { id: ++handSeq, filt: [], pts: null, prev: null, pinch: false, seen: now, releasedAt: 0, born: now, hits: 0, poseN: 0 };
       var mc = engine === 'mp' ? 3.5 : 1.6; beta = (engine === 'mp' ? 14 : 5) / DIAG;      // MediaPipe is steadier, so it needs less smoothing (less lag)
       for (var i = 0; i < 21; i++) h.filt.push([new OneEuro(mc, beta), new OneEuro(mc, beta)]);
       updateHand(h, d, now); h.prev = null; hands.push(h);
@@ -265,9 +291,50 @@
     h.pts = d.p.map(function (k, i) { return [h.filt[i][0].f(k[0], now), h.filt[i][1].f(k[1], now)]; });
     h.c = palm(h.pts); h.s = Math.max(8, dist(h.pts[0], h.pts[9])); h.seen = now; h.hits = (h.hits || 0) + 1;
     var r = dist(h.pts[4], h.pts[8]) / h.s, was = h.pinch;
-    h.pinch = was ? r < 0.48 : r < 0.32;                                 // hysteresis: no flicker at the edge
+    var ir = dist(h.pts[8], h.pts[0]) / Math.max(1, dist(h.pts[5], h.pts[0]));   // in a fist the thumb also lies by the index tip, but the index is curled into the palm
+    h.pinch = was ? r < 0.48 && ir > 1.05 : r < 0.32 && ir > 1.15;      // hysteresis: no flicker at the edge
     if (was && !h.pinch) h.releasedAt = now;
+    h.prevPP = h.prev && h.pp ? h.pp : null;
     h.pp = mid(h.pts[4], h.pts[8]);
+    classifyPose(h, now);
+    h.xs = (h.xs || []).filter(function (q) { return now - q[0] < 600; }); h.xs.push([now, h.pts[9][0], h.pts[9][1]]);
+    h.trail = h.trail || {};
+    [['pp', h.pp], [8, h.pts[8]], [12, h.pts[12]], [9, h.pts[9]]].forEach(function (q) {
+      var tr = h.trail[q[0]] = (h.trail[q[0]] || []).filter(function (o) { return now - o[2] < 320; });
+      tr.push([q[1][0], q[1][1], now]); if (tr.length > 14) tr.shift();
+    });
+  }
+  /* ---------- hand poses ----------
+     A finger is straight when its tip is far from the wrist compared with its knuckle, and curled
+     when the tip comes back near the palm; between the two it counts as neither. Each test has a
+     little hysteresis, and a new pose must be seen twice in a row before it takes over. */
+  function classifyPose(h, now) {
+    var w = h.pts[0], e = h.ext || (h.ext = [false, false, false, false, false]), c = h.curl || (h.curl = [false, false, false, false, false]);
+    FINGERS.forEach(function (f, i) {
+      var r = dist(h.pts[f[0]], w) / Math.max(1, dist(h.pts[f[1]], w));
+      e[i + 1] = e[i + 1] ? r > 1.42 : r > 1.55; c[i + 1] = c[i + 1] ? r < 1.38 : r < 1.28;
+    });
+    var tr = dist(h.pts[4], h.pts[5]) / h.s; e[0] = e[0] ? tr > 0.38 : tr > 0.46;
+    var p = h.pinch ? 'pinch'
+      : (c[1] && c[2] && c[3] && c[4]) ? 'fist'
+      : (e[0] && e[1] && e[2] && e[3] && e[4]) ? 'open'
+      : (e[1] && e[4] && c[2] && c[3]) ? 'rock'
+      : (e[1] && c[2] && c[3] && c[4]) ? 'point' : 'relaxed';
+    if (p === h.poseCand) h.poseN++; else { h.poseCand = p; h.poseN = 1; }
+    if (!h.pose || ((h.poseN >= 2 || p === 'pinch' || h.pose === 'pinch') && h.pose !== p)) { h.pose = p; h.poseAt = now; }
+  }
+  /* A shaking hand gives vibrato: the hand's sideways offset from its recent average becomes a pitch
+     offset, but only once it has changed direction twice, so an ordinary movement does not wobble the note. */
+  function shakeCents(h) {
+    var xs = h.xs || []; if (xs.length < 5) return 0;
+    var mean = 0, lo = 1e9, hi = -1e9, rev = 0, dirPrev = 0;
+    xs.forEach(function (q, i) {
+      mean += q[1]; lo = Math.min(lo, q[1]); hi = Math.max(hi, q[1]);
+      if (i) { var d = q[1] - xs[i - 1][1]; if (Math.abs(d) > 0.0015 * DIAG) { var dir = d > 0 ? 1 : -1; if (dirPrev && dir !== dirPrev) rev++; dirPrev = dir; } }
+    });
+    mean /= xs.length;
+    if (rev < 2 || hi - lo < 0.006 * DIAG) return 0;
+    return clamp((h.pts[9][0] - mean) / (0.012 * DIAG) * 35, -45, 45);
   }
 
   /* ================= geometry ================= */
@@ -302,32 +369,63 @@
     pluck(s, 0.5, 0.55, now, true);
     return s;
   }
-  function pluck(s, u, vel, now, force) {
+  /* style: 'pick' (bright, near the bridge, with a click), 'palm' (palm-muted), 'finger' or 'snap' (a pulled string let go). */
+  function pluck(s, u, vel, now, force, style) {
     if (!force && (now < s.quietUntil || now - s.last < 90)) return false;
-    s.last = now; s.vib.push({ t0: now, amp: vel, p: u }); if (s.vib.length > 3) s.vib.shift();
+    s.last = now; s.vib.push({ t0: now, amp: style === 'palm' ? vel * 0.35 : vel, p: u }); if (s.vib.length > 3) s.vib.shift();
     var x = s.a[0] + (s.b[0] - s.a[0]) * u, y = s.a[1] + (s.b[1] - s.a[1]) * u;
     var muted = s.midi === null;
-    if (!muted) playNote(s.midi, vel, Math.min(u, 1 - u), x, false); else playNote(s.mutedMidi || 40, vel, 0.3, x, true);
-    sparks(s, x, y, vel, muted);
-    if (!muted && !s.strum) labels.push({ x: x, y: y, text: noteName(s.midi), t0: now, hue: hueOf(s.midi) });
+    if (s.voice) stopVoice(s.voice, 0.008);                              // one string, one note: a new pluck stops the old one
+    s.voice = !muted ? playNote(s.midi, vel, Math.min(u, 1 - u), x, false, { pick: style === 'pick', palm: style === 'palm' })
+                     : playNote(s.mutedMidi || 40, vel, 0.3, x, true);
+    sparks(s, x, y, vel, muted || style === 'palm');
+    var hue = muted ? 0 : hueOf(s.midi);
+    ripples.push({ x: x, y: y, t0: now, hue: hue, r: (style === 'palm' ? 18 : 30 + 40 * vel), sat: muted || style === 'palm' ? 20 : 90 });
+    if (ripples.length > 40) ripples.shift();
+    if (!muted) lastPluck = { x: x, y: y, hue: hue, t: now };
+    if (!muted && !s.strum) labels.push({ x: x, y: y, text: noteName(s.midi), t0: now, hue: hue });
     stats.plucks++; return true;
+  }
+  /* The pull-and-let-go pluck: a pinched string follows the fingers; released, it snaps back and sounds. */
+  function grabOffset(g) {
+    var s = g.s, dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], l = Math.hypot(dx, dy) || 1;
+    return clamp(((g.p[0] - s.a[0]) * -dy + (g.p[1] - s.a[1]) * dx) / l, -0.12 * DIAG, 0.12 * DIAG);
   }
   function interactStrings(now) {
     var pin = hands.filter(function (h) { return h.pinch; }).sort(function (a, b) { return a.pp[0] - b.pp[0]; });
-    var src = { live: live };
-    if (pin.length >= 2) { makeLive(pin[0].pp, pin[pin.length - 1].pp, now, src); live = src.live; holdDel = null; }
-    else {
-      if (live) { commit(live, now); live = null; }
-      if (pin.length === 1) {
-        var p = pin[0].pp, best = null;
-        strings.forEach(function (s) { var r = segDist(p, s.a, s.b); if (r.u > 0.08 && r.u < 0.92 && r.d < 0.035 * DIAG && (!best || r.d < best.d)) best = { s: s, d: r.d }; });
-        if (best) {
-          if (!holdDel || holdDel.s !== best.s) holdDel = { s: best.s, t0: now };
-          holdDel.p = p;
-          if (now - holdDel.t0 > 800) { removeString(holdDel.s); holdDel = null; }
-        } else holdDel = null;
-      } else holdDel = null;
+    var src = { live: live }, PULL = 0.014 * DIAG;
+    if (pin.length >= 2) { makeLive(pin[0].pp, pin[pin.length - 1].pp, now, src); live = src.live; holdDel = null; grab = null; return; }
+    if (live) { commit(live, now); live = null; }
+    if (pin.length === 1) {
+      var h1 = pin[0], p = h1.pp;
+      if (!grab || strings.indexOf(grab.s) < 0) {
+        var best = null;
+        strings.forEach(function (s) { var r = segDist(p, s.a, s.b); if (r.u > 0.08 && r.u < 0.92 && r.d < 0.035 * DIAG && (!best || r.d < best.d)) best = { s: s, d: r.d, u: r.u }; });
+        grab = best ? { s: best.s, u: best.u, t0: now, hand: h1.id, p: p, d: 0, max: 0 } : null;
+        if (grab) damp(grab.s, now, 0.02);                              // fingers on the string stop it ringing
+      }
+      if (grab && grab.hand === h1.id) {
+        grab.p = p; grab.d = grabOffset(grab); grab.max = Math.max(grab.max, Math.abs(grab.d));
+        holdDel = grab.max < PULL ? { s: grab.s, t0: grab.t0, p: p } : null;
+        if (holdDel && now - grab.t0 > 800) { removeString(grab.s); grab = null; holdDel = null; }
+      }
+    } else {
+      if (grab && grab.max >= PULL && strings.indexOf(grab.s) >= 0) {
+        var g = grab, vel = clamp(Math.abs(g.d) / (0.07 * DIAG), 0.25, 1);
+        pluck(g.s, clamp(g.u, 0.08, 0.92), vel, now, true, 'snap');
+        fx.snap.push({ s: g.s, u: g.u, d: g.d, t0: now });
+      }
+      grab = null; holdDel = null;
     }
+  }
+  /* A fist swept through strings silences them. */
+  function dampSweep(p0, p1, now) {
+    strings.forEach(function (s) {
+      if (!crossing(p0, p1, s.a, s.b) || (!s.voice && !s.vib.length)) return;
+      damp(s, now); var m = mid(s.a, s.b);
+      ripples.push({ x: (p0[0] + p1[0]) / 2, y: (p0[1] + p1[1]) / 2, t0: now, hue: 0, r: 26, sat: 0 });
+      labels.push({ x: m[0], y: m[1], text: 'muted', t0: now, hue: 0 });
+    });
   }
   function removeString(s) { var i = strings.indexOf(s); if (i < 0) return; burst(s, 40); strings.splice(i, 1); }
 
@@ -348,32 +446,86 @@
     strum.forEach(function (s, i) { s.midi = frets[i] === null ? null : TUNING[i] + frets[i]; s.mutedMidi = TUNING[i] + 5; });
   }
   function interactStrum(now) {
+    var fretHand = null;
     hands.forEach(function (h) {
       var onFretSide = S.lefty ? h.c[0] > 0.55 * W : h.c[0] < 0.45 * W;
       if (!onFretSide) return;
+      fretHand = h;
+      if (h.pose === 'open' && now - h.poseAt > 220 && h.dampedAt !== h.poseAt) {   // an open palm on the strings: silence
+        h.dampedAt = h.poseAt; var any = false;
+        strum.forEach(function (s) { if (s.voice || s.vib.length) any = true; damp(s, now, 0.03); });
+        if (any) fx.damp.push({ x: h.c[0], y: h.c[1], t0: now });
+        return;
+      }
+      if (h.pose === 'open' || h.pose === 'fist') return;
       var tip = h.pts[8];
       zones.forEach(function (z, i) {
-        if (tip[0] > z.x - 0.05 * W && tip[0] < z.x + z.w + 0.05 * W && tip[1] >= z.y && tip[1] < z.y + z.h + 6 && chordIdx !== i) { chordIdx = i; tuneStrum(); }
+        if (tip[0] > z.x - 0.05 * W && tip[0] < z.x + z.w + 0.05 * W && tip[1] >= z.y && tip[1] < z.y + z.h + 6 && chordIdx !== i) changeChord(i, now);
       });
+    });
+    // vibrato: shake the chord hand, and the ringing strings waver with it
+    var c = fretHand ? shakeCents(fretHand) : 0;
+    vibCents = vibCents * 0.5 + c * 0.5;
+    if (ac) strum.forEach(function (s) { if (s.voice) try { s.voice.src.detune.setTargetAtTime(vibCents, ac.currentTime, 0.025); } catch (e) {} });
+  }
+  function changeChord(i, now) {
+    var before = strum.map(function (s) { return s.midi; }), rang = false;
+    chordIdx = i; tuneStrum(); fx.chord = now;
+    strum.forEach(function (s, j) { if (s.voice && s.midi !== before[j]) { rang = true; damp(s, now, 0.05); } });   // fingers leave the old frets
+    if (rang) squeak();
+  }
+  /* 🤘 held for a moment switches to electric overdrive, and back. */
+  function rockSign(now) {
+    hands.forEach(function (h) {
+      if (h.pose !== 'rock' || now - h.poseAt < 380 || h.rockAt === h.poseAt) return;
+      h.rockAt = h.poseAt; fx.rock = now;
+      if (S.tone !== 'electric') { prevTone = S.tone; S.tone = 'electric'; } else S.tone = prevTone && prevTone !== 'electric' ? prevTone : 'acoustic';
+      bufCache = {}; cacheKeys = []; applyTone(); saveS(); var sel = $('tone'); if (sel) sel.value = S.tone;
+      toast(S.tone === 'electric' ? '🤘 Electric guitar with overdrive' : 'Back to ' + $('tone').selectedOptions[0].textContent.toLowerCase());
     });
   }
 
   /* ================= plucking, for every mode and input ================= */
-  function sweep(p0, p1, dtMs, now) {
-    var list = S.mode === 'strum' ? strum : strings, vel = speedVel(p0, p1, dtMs), hits = [];
+  var STYLE = { pick: { vel: 1.1, u: function (i) { return 0.1 + 0.05 * i / 5; } }, finger: { vel: 0.85, u: function () { return 0.3; } },
+                palm: { vel: 0.95, u: function () { return 0.14; } }, snap: { vel: 1, u: function () { return 0.3; } } };
+  /* A stroke is one movement in one direction; a camera frame only sees part of it. An up-stroke
+     on a guitar mostly catches the treble strings, and the strum light shows once a stroke has played three strings. */
+  var touchStroke = {};
+  function sweep(p0, p1, dtMs, now, style, h) {
+    var list = S.mode === 'strum' ? strum : strings, st = STYLE[style || 'finger'], vel = clamp(speedVel(p0, p1, dtMs) * st.vel, 0.1, 1), hits = [];
     list.forEach(function (s) { var c = crossing(p0, p1, s.a, s.b); if (c && (s.strum || (c.u > 0.05 && c.u < 0.95))) hits.push({ s: s, c: c }); });
+    if (!hits.length) return;
     hits.sort(function (a, b) { return a.c.t - b.c.t; });                 // in the order the finger met them: a real strum
-    hits.forEach(function (h) { pluck(h.s, h.s.strum ? 0.18 + 0.1 * h.s.i / 5 : h.c.u, vel, now, false); });
+    var dir = p1[1] >= p0[1] ? 1 : -1, owner = h || touchStroke, k = owner.stroke;
+    if (!k || k.dir !== dir || now - k.t > 260) k = owner.stroke = { dir: dir, t: now, n: 0, shown: false };
+    if (S.mode === 'strum' && dir < 0) hits = hits.filter(function (x) { return x.s.i > 1; });
+    hits.forEach(function (x) { if (pluck(x.s, x.s.strum ? st.u(x.s.i) : x.c.u, x.s.strum ? vel * (dir > 0 ? 1 : 0.8) * (1 - 0.03 * k.n) : vel, now, false, style)) k.n++; });
+    k.t = now;
+    if (S.mode === 'strum') {
+      fx.last = { style: style || 'finger', down: dir > 0, n: k.n };
+      if (k.n >= 3 && !k.shown) { k.shown = true; fx.strum.push({ t0: now, down: dir > 0, style: style, hue: hueOf((strum.filter(function (s) { return s.midi !== null; })[0] || { midi: 40 }).midi) }); }
+    }
   }
+  function strumStyle(h) { return h.pose === 'pinch' ? 'pick' : h.pose === 'fist' ? 'palm' : 'finger'; }
   function interact(now) {
     if (S.mode === 'keys') return interactKeys(now);
     if (S.mode === 'drums') return interactDrums(now);
     if (S.mode === 'tabla') return interactTabla(now);
     if (S.mode === 'theremin') return interactTheremin(now);
+    rockSign(now);
     if (S.mode === 'strings') interactStrings(now); else interactStrum(now);
     hands.forEach(function (h) {
-      if (!h.prev || h.pinch || now - h.releasedAt < 250) return;
-      (S.mode === 'strum' ? [8] : [8, 12]).forEach(function (k) { sweep(h.prev[k], h.pts[k], h.dt, now); });   // strumming: one fingertip, like a pick
+      if (!h.prev || h.poseAt === now) return;                            // a pose that just changed would make a jump, not a stroke
+      if (S.mode === 'strum') {
+        var onFretSide = S.lefty ? h.c[0] > 0.55 * W : h.c[0] < 0.45 * W; if (onFretSide) return;
+        var style = strumStyle(h);
+        if (style === 'pick') { if (h.prevPP) sweep(h.prevPP, h.pp, h.dt, now, 'pick', h); }
+        else sweep(h.prev[style === 'palm' ? 9 : 8], h.pts[style === 'palm' ? 9 : 8], h.dt, now, style, h);
+        return;
+      }
+      if (h.pinch || now - h.releasedAt < 250) return;
+      if (h.pose === 'fist') { dampSweep(h.prev[9], h.pts[9], now); return; }
+      [8, 12].forEach(function (k) { sweep(h.prev[k], h.pts[k], h.dt, now, 'finger', h); });
     });
   }
 
@@ -875,7 +1027,7 @@
     initAudio(); try { canvas.setPointerCapture(e.pointerId); } catch (er) {}
     var p = toCanvas(e), now = performance.now(); pointers[e.pointerId] = { p: p, t: now };
     pointerDownInst(e.pointerId, p, now);
-    if (S.mode === 'strum') zones.forEach(function (z, i) { if (p[0] >= z.x && p[0] <= z.x + z.w && p[1] >= z.y && p[1] <= z.y + z.h) { chordIdx = i; tuneStrum(); } });
+    if (S.mode === 'strum') zones.forEach(function (z, i) { if (p[0] >= z.x && p[0] <= z.x + z.w && p[1] >= z.y && p[1] <= z.y + z.h && chordIdx !== i) changeChord(i, performance.now()); });
     pointerLive(now);
   });
   canvas.addEventListener('pointermove', function (e) {
@@ -916,6 +1068,10 @@
      sin(kπp)/k² for a pluck at p, so a pluck near the end sounds and looks brighter. */
   function stringPath(s, now) {
     var n = 36, dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], l = Math.hypot(dx, dy) || 1, nx = -dy / l, ny = dx / l, pts = [], act = false;
+    if (grab && grab.s === s) {                                            // pulled by a pinch: two straight segments to the fingers
+      for (var gi = 0; gi <= n; gi++) { var gu = gi / n, w = gu < grab.u ? gu / grab.u : (1 - gu) / (1 - grab.u); pts.push([s.a[0] + dx * gu + nx * grab.d * w, s.a[1] + dy * gu + ny * grab.d * w]); }
+      return { pts: pts, act: true };
+    }
     var vs = s.vib.filter(function (v) { return now - v.t0 < 2500; }); s.vib = vs;
     for (var i = 0; i <= n; i++) {
       var u = i / n, d = 0;
@@ -974,18 +1130,109 @@
   }
   function drawStrum(now, k) {
     var r = strum[0], body = { x: r.a[0], y: strum[0].a[1], w: r.b[0] - r.a[0], h: strum[5].a[1] - strum[0].a[1] };
-    ctx.fillStyle = 'rgba(10,14,20,.35)'; rrect(body.x - 10 * k, body.y - 22 * k, body.w + 20 * k, body.h + 44 * k, 14 * k); ctx.fill();
+    var bx = body.x - 10 * k, by = body.y - 22 * k, bw = body.w + 20 * k, bh = body.h + 44 * k;
+    var grd = ctx.createLinearGradient(bx, by, bx, by + bh); grd.addColorStop(0, 'rgba(60,38,20,.55)'); grd.addColorStop(1, 'rgba(28,18,10,.6)');
+    ctx.fillStyle = grd; rrect(bx, by, bw, bh, 18 * k); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,214,150,.18)'; ctx.lineWidth = 2 * k; rrect(bx, by, bw, bh, 18 * k); ctx.stroke();
+    var hole = [S.lefty ? bx + bw * 0.62 : bx + bw * 0.38, by + bh / 2], hr = bh * 0.34, beat = level * 18 * k;   // the sound hole breathes with the sound
+    ctx.fillStyle = 'rgba(0,0,0,.55)'; disc(hole, hr + beat * 0.3); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,214,150,.35)'; ctx.lineWidth = 3 * k; disc(hole, hr + 6 * k + beat * 0.3); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,214,150,.15)'; ctx.lineWidth = 1.5 * k; disc(hole, hr + 13 * k + beat * 0.5); ctx.stroke();
+    var bridgeX = S.lefty ? bx + bw * 0.1 : bx + bw * 0.9;
+    ctx.fillStyle = 'rgba(20,12,6,.85)'; rrect(bridgeX - 7 * k, by + 10 * k, 14 * k, bh - 20 * k, 4 * k); ctx.fill();
     zones.forEach(function (z, i) {
-      var on = i === chordIdx;
-      ctx.fillStyle = on ? 'rgba(61,220,151,.85)' : 'rgba(10,14,20,.5)'; rrect(z.x, z.y, z.w, z.h, 10 * k); ctx.fill();
+      var on = i === chordIdx, pop = on ? Math.max(0, 1 - (now - fx.chord) / 350) : 0, g = pop * 6 * k;
+      ctx.fillStyle = on ? 'rgba(61,220,151,.85)' : 'rgba(10,14,20,.5)'; rrect(z.x - g, z.y - g, z.w + 2 * g, z.h + 2 * g, 10 * k); ctx.fill();
+      if (pop) { ctx.save(); ctx.shadowColor = '#3ddc97'; ctx.shadowBlur = 30 * pop * k; ctx.strokeStyle = 'rgba(61,220,151,' + pop + ')'; ctx.lineWidth = 3 * k; rrect(z.x - g, z.y - g, z.w + 2 * g, z.h + 2 * g, 10 * k); ctx.stroke(); ctx.restore(); }
       ctx.strokeStyle = on ? '#3ddc97' : 'rgba(255,255,255,.18)'; ctx.lineWidth = 1.5 * k; rrect(z.x, z.y, z.w, z.h, 10 * k); ctx.stroke();
-      ctx.fillStyle = on ? '#04261a' : 'rgba(255,255,255,.85)'; ctx.font = '700 ' + Math.min(26 * k, z.h * 0.5) + 'px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = on ? '#04261a' : 'rgba(255,255,255,.85)'; ctx.font = '700 ' + Math.min(26 * k, z.h * 0.5) * (1 + 0.15 * pop) + 'px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(z.name, z.x + z.w / 2, z.y + z.h / 2);
     });
     ctx.textBaseline = 'alphabetic';
     strum.forEach(function (s) { drawString(s, now, k); });
+    // the strum: a band of light sweeping across the strings in the direction of the stroke
+    fx.strum = fx.strum.filter(function (f) { return now - f.t0 < 320; });
+    fx.strum.forEach(function (f) {
+      var t = (now - f.t0) / 320, yy = f.down ? by + bh * t : by + bh * (1 - t), col = f.style === 'palm' ? '255,140,90' : f.style === 'pick' ? '255,200,90' : '160,240,220';
+      var g2 = ctx.createLinearGradient(0, yy - 40 * k, 0, yy + 40 * k);
+      g2.addColorStop(0, 'rgba(' + col + ',0)'); g2.addColorStop(0.5, 'rgba(' + col + ',' + 0.4 * (1 - t) + ')'); g2.addColorStop(1, 'rgba(' + col + ',0)');
+      ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = g2; ctx.fillRect(bx, yy - 40 * k, bw, 80 * k); ctx.restore();
+    });
     ctx.font = '600 ' + 13 * k + 'px system-ui,sans-serif'; ctx.fillStyle = 'rgba(255,255,255,.6)'; ctx.textAlign = 'center';
-    ctx.fillText('strum here', body.x + body.w / 2, body.y + body.h + 38 * k);
+    ctx.fillText('strum here · pinch = pick · fist = palm mute', body.x + body.w / 2, body.y + body.h + 38 * k);
+  }
+  /* What each hand is doing, in a small label above it. */
+  var POSE_LABEL = { pick: '◆ Pick', palm: '✊ Palm mute', damp: '✋ Damp', rock: '🤘 Hold for electric', vibrato: '〰 Vibrato' };
+  function handRole(h, now) {
+    if (S.mode !== 'strum' && S.mode !== 'strings') return null;
+    if (h.pose === 'rock' && h.rockAt !== h.poseAt) return 'rock';
+    if (S.mode === 'strings') return h.pose === 'fist' ? 'damp' : null;
+    var fret = S.lefty ? h.c[0] > 0.55 * W : h.c[0] < 0.45 * W;
+    if (fret) return h.pose === 'open' ? 'damp' : Math.abs(vibCents) > 6 ? 'vibrato' : null;
+    return h.pose === 'pinch' ? 'pick' : h.pose === 'fist' ? 'palm' : null;
+  }
+  function drawBadges(now, k) {
+    seenHands().forEach(function (h) {
+      var role = handRole(h, now); if (!role) { h.badgeA = Math.max(0, (h.badgeA || 0) - 0.08); if (!h.badgeA) return; role = h.badgeR; } else { h.badgeA = Math.min(1, (h.badgeA || 0) + 0.15); h.badgeR = role; }
+      var top = Math.min.apply(null, h.pts.map(function (q) { return q[1]; })), x = h.c[0], y = top - 22 * k, txt = POSE_LABEL[role];
+      if (role === 'rock') { var f = clamp((now - h.poseAt) / 380, 0, 1); txt = f < 1 ? txt : '🤘'; }
+      ctx.font = '700 ' + 14 * k + 'px system-ui,sans-serif'; var tw = ctx.measureText(txt).width + 18 * k;
+      ctx.globalAlpha = h.badgeA; ctx.fillStyle = 'rgba(8,12,18,.78)'; rrect(x - tw / 2, y - 18 * k, tw, 26 * k, 13 * k); ctx.fill();
+      ctx.strokeStyle = role === 'palm' ? '#ff8c5a' : role === 'pick' ? '#ffc85a' : role === 'damp' ? '#b8c0cc' : '#3ddc97'; ctx.lineWidth = 1.5 * k; ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.fillText(txt, x, y);
+      if (role === 'rock') { var ff = clamp((now - h.poseAt) / 380, 0, 1); ctx.strokeStyle = '#ff5db1'; ctx.lineWidth = 3 * k; ctx.beginPath(); ctx.arc(x, y + 34 * k, 12 * k, -Math.PI / 2, -Math.PI / 2 + ff * 6.283); ctx.stroke(); }
+      ctx.globalAlpha = 1;
+    });
+  }
+  /* Comet trails behind the fingertips that play. */
+  function drawTrails(now, k) {
+    seenHands().forEach(function (h) {
+      if (!h.trail) return;
+      var keys = [];
+      if (S.mode === 'strum') { var fret = S.lefty ? h.c[0] > 0.55 * W : h.c[0] < 0.45 * W; if (!fret) keys = [h.pose === 'pinch' ? 'pp' : h.pose === 'fist' ? 9 : 8]; }
+      else if (S.mode === 'strings' && !h.pinch) keys = h.pose === 'fist' ? [9] : [8, 12];
+      var col = h.pose === 'pinch' ? '255,200,90' : h.pose === 'fist' ? (S.mode === 'strum' ? '255,140,90' : '190,200,210') : '170,245,225';
+      keys.forEach(function (key) {
+        var tr = h.trail[key]; if (!tr || tr.length < 2) return;
+        for (var i = 1; i < tr.length; i++) {
+          var a = (1 - (now - tr[i][2]) / 320) * (i / tr.length); if (a <= 0) continue;
+          ctx.strokeStyle = 'rgba(' + col + ',' + a * 0.85 + ')'; ctx.lineWidth = (2 + 9 * i / tr.length) * k; ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.moveTo(tr[i - 1][0], tr[i - 1][1]); ctx.lineTo(tr[i][0], tr[i][1]); ctx.stroke();
+        }
+      });
+    });
+  }
+  function drawGlow(now, k) {                                              // a soft light that pulses with the sound
+    if (level < 0.01) return;
+    var c, hue, R;
+    if (S.mode === 'strum') { c = [mid(strum[0].a, strum[0].b)[0], (strum[0].a[1] + strum[5].a[1]) / 2]; hue = fx.strum.length ? fx.strum[fx.strum.length - 1].hue : hueOf((strum.filter(function (s) { return s.midi !== null; })[0] || { midi: 40 }).midi); R = 0.45 * W; }
+    else if (lastPluck) { c = [lastPluck.x, lastPluck.y]; hue = lastPluck.hue; R = 0.35 * DIAG; }
+    else return;
+    var g = ctx.createRadialGradient(c[0], c[1], 0, c[0], c[1], R), a = clamp(level * 2.2, 0, 0.42);
+    g.addColorStop(0, 'hsla(' + hue + ',85%,60%,' + a + ')'); g.addColorStop(1, 'hsla(' + hue + ',85%,60%,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+  function drawFx(now, k) {
+    ripples = ripples.filter(function (r) { return now - r.t0 < 500; });
+    ripples.forEach(function (r) {
+      var t = (now - r.t0) / 500, e = 1 - Math.pow(1 - t, 3);
+      ctx.strokeStyle = 'hsla(' + r.hue + ',' + r.sat + '%,75%,' + (1 - t) * 0.8 + ')'; ctx.lineWidth = (3 - 2 * t) * k; disc([r.x, r.y], (6 + r.r * e) * k); ctx.stroke();
+    });
+    fx.damp = fx.damp.filter(function (d) { return now - d.t0 < 600; });
+    fx.damp.forEach(function (d) { var t = (now - d.t0) / 600; ctx.strokeStyle = 'rgba(200,210,220,' + (1 - t) * 0.6 + ')'; ctx.lineWidth = 6 * (1 - t) * k; disc([d.x, d.y], 30 * k + 0.5 * W * t); ctx.stroke(); });
+    fx.snap = fx.snap.filter(function (f) { return now - f.t0 < 400; });
+    fx.snap.forEach(function (f) {                                       // the string's ghost, still bent, fading as it snaps back
+      var s = f.s, t = (now - f.t0) / 400, dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], l = Math.hypot(dx, dy) || 1, nx = -dy / l, ny = dx / l, d = f.d * (1 - t) * Math.cos(t * 9);
+      var px = s.a[0] + dx * f.u + nx * d, py = s.a[1] + dy * f.u + ny * d;
+      ctx.strokeStyle = 'rgba(255,255,255,' + 0.5 * (1 - t) + ')'; ctx.lineWidth = 2 * k; ctx.beginPath(); ctx.moveTo(s.a[0], s.a[1]); ctx.lineTo(px, py); ctx.lineTo(s.b[0], s.b[1]); ctx.stroke();
+    });
+    if (fx.rock && now - fx.rock < 900) {                                // 🤘: a burst of stage light
+      var t = (now - fx.rock) / 900, g = ctx.createRadialGradient(W / 2, H, 0, W / 2, H, DIAG * 0.8);
+      g.addColorStop(0, 'rgba(255,60,160,' + 0.45 * (1 - t) + ')'); g.addColorStop(0.5, 'rgba(255,170,40,' + 0.18 * (1 - t) + ')'); g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+      ctx.save(); ctx.globalAlpha = 1 - t; ctx.font = '900 ' + (60 + 40 * t) * k + 'px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+      ctx.shadowColor = '#ff3ca0'; ctx.shadowBlur = 30 * k; ctx.fillText(S.tone === 'electric' ? '🤘 ELECTRIC' : 'ACOUSTIC', W / 2, H * 0.22); ctx.restore();
+    }
   }
   function rrect(x, y, w, h, r) { ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h); }
   var lastFrame = 0;
@@ -993,11 +1240,13 @@
     requestAnimationFrame(render);
     var dt = lastFrame ? Math.min(0.05, (now - lastFrame) / 1000) : 0.016; lastFrame = now;
     var r = canvas.getBoundingClientRect(), k = r.width ? Math.max(1, 1 / Math.min(r.width / W, r.height / H)) : 1;
+    if (analyser) { analyser.getFloatTimeDomainData(levelBuf); var sum = 0; for (var li = 0; li < levelBuf.length; li += 2) sum += levelBuf[li] * levelBuf[li]; var rms = Math.sqrt(sum / (levelBuf.length / 2)); level = rms > level ? rms : level * 0.9 + rms * 0.1; }
     if (running && video.readyState >= 2) {
       ctx.save(); if (facing === 'user') { ctx.translate(W, 0); ctx.scale(-1, 1); } ctx.drawImage(video, 0, 0, W, H); ctx.restore();
       ctx.fillStyle = 'rgba(6,8,12,.28)'; ctx.fillRect(0, 0, W, H);
     } else { ctx.fillStyle = '#07090d'; ctx.fillRect(0, 0, W, H); }
     ctx.globalCompositeOperation = 'lighter';
+    if (S.mode === 'strum' || S.mode === 'strings') drawGlow(now, k);
     if (S.mode === 'strum') { ctx.globalCompositeOperation = 'source-over'; drawStrum(now, k); ctx.globalCompositeOperation = 'lighter'; }
     else if (S.mode === 'strings') strings.forEach(function (s) { drawString(s, now, k); });
     else {
@@ -1011,6 +1260,7 @@
       var a = 1 - p.life / p.max; ctx.strokeStyle = 'hsla(' + p.hue + ',' + p.sat + '%,75%,' + a + ')'; ctx.lineWidth = 1.6 * k;
       ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.025, p.y - p.vy * 0.025); ctx.stroke();
     }
+    if (S.mode === 'strum' || S.mode === 'strings') { drawTrails(now, k); drawFx(now, k); }
     ctx.globalCompositeOperation = 'source-over';
     for (i = labels.length - 1; i >= 0; i--) {
       var L = labels[i], age = (now - L.t0) / 1000; if (age > 1.1) { labels.splice(i, 1); continue; }
@@ -1023,9 +1273,12 @@
       ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = 3 * k; ctx.beginPath(); ctx.arc(holdDel.p[0], holdDel.p[1], 16 * k, -Math.PI / 2, -Math.PI / 2 + f * 6.283); ctx.stroke();
     }
     drawHands(k);
+    drawBadges(now, k);
     if (S.mode === 'strum') {
-      ctx.font = '800 ' + 30 * k + 'px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,255,255,.92)';
-      ctx.fillText(CHORD_SETS[S.chords][chordIdx], lx(0.735 * W), 0.24 * H);
+      var pop = Math.max(0, 1 - (now - fx.chord) / 400), sw = fx.strum.length ? 1 - (now - fx.strum[fx.strum.length - 1].t0) / 320 : 0;
+      ctx.save(); ctx.font = '800 ' + 30 * k * (1 + 0.35 * pop + 0.12 * Math.max(0, sw)) + 'px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,255,255,.92)';
+      if (pop || sw > 0) { ctx.shadowColor = '#3ddc97'; ctx.shadowBlur = 24 * k * Math.max(pop, sw); }
+      ctx.fillText(CHORD_SETS[S.chords][chordIdx], lx(0.735 * W), 0.24 * H); ctx.restore();
     }
     if (rec) { ctx.fillStyle = '#ff4d4d'; ctx.beginPath(); ctx.arc(22 * k, 22 * k, 7 * k, 0, 6.283); ctx.fill(); ctx.font = '700 ' + 13 * k + 'px system-ui'; ctx.textAlign = 'left'; ctx.fillText('REC', 34 * k, 27 * k); }
   }
@@ -1039,11 +1292,11 @@
     if (S.mode === 'drums') return any ? 'Strike down at a pad and stop sharply, like a drumstick.' : 'Show your hands to the camera, then strike down at the pads.';
     if (S.mode === 'tabla') return any ? 'Strike down and stop: dayan rim for Na, black centre for Tin, bayan for Ge.' : 'Show both hands to the camera.';
     if (S.mode === 'theremin') return any ? 'Raise the ' + (S.lefty ? 'left' : 'right') + '-side hand for higher notes; the other hand sets the volume.' : 'Show your hands to the camera.';
-    if (S.mode === 'strum') return hands.length ? 'Point at a chord with one hand. Sweep the other hand’s fingers across the strings.' : 'Show both hands to the camera.';
+    if (S.mode === 'strum') return hands.length ? 'Point at a chord with one hand. Strum with the other: pinch for a pick, a fist for palm mute.' : 'Show both hands to the camera.';
     if (!seenHands().length) return 'Show your hands to the camera, palms facing it, in good light.';
     if (live) return 'Pull apart to stretch, open your fingers to place the string.';
     if (!strings.length) return 'Pinch thumb and index on both hands, then pull apart.';
-    return 'Sweep a fingertip through a string to pluck it. Pinch one string and hold to delete it.';
+    return 'Sweep a fingertip through a string, or pinch it, pull and let go. A fist mutes; pinch and hold still to delete.';
   }
   async function detectLoop(g) {
     while (running && g === gen) {
@@ -1110,7 +1363,7 @@
   /* ================= controls ================= */
   function setMode(m) {
     releaseAll(); therState.tip = null;
-    S.mode = m; saveS(); live = null; plive = null; holdDel = null;
+    S.mode = m; saveS(); live = null; plive = null; holdDel = null; grab = null; ripples = []; fx.strum = []; fx.damp = []; fx.snap = [];
     document.querySelectorAll('#modeSeg button').forEach(function (b) { b.classList.toggle('on', b.dataset.mode === m); });
     $('undoBtn').style.display = $('clearBtn').style.display = m === 'strings' ? '' : 'none';
     document.querySelectorAll('[data-modes]').forEach(function (el) { el.style.display = el.dataset.modes.split(' ').indexOf(m) >= 0 ? '' : 'none'; });
@@ -1132,9 +1385,12 @@
     h.innerHTML = S.mode === 'strings'
       ? '<p><b>Make a string:</b> pinch thumb and index finger on both hands, then pull your hands apart. A ruler shows the note. Open your fingers to leave the string in the air.</p>' +
         '<p><b>Play:</b> sweep a fingertip through a string. A faster sweep plays louder, and plucking near the end sounds brighter. Shorter strings play higher notes, as on a real string.</p>' +
-        '<p><b>Delete:</b> pinch one string with one hand and hold for a moment. On a touch screen, use two fingers to stretch a string and one to pluck.</p>'
+        '<p><b>Pull and let go:</b> pinch a string with one hand, pull it aside and open your fingers. It snaps back and sounds; the further you pull, the louder. <b>Mute:</b> sweep a fist through ringing strings to silence them.</p>' +
+        '<p><b>Delete:</b> pinch one string and hold still for a moment. <b>🤘 Rock sign:</b> hold it to switch to electric overdrive, and again to switch back. On a touch screen, use two fingers to stretch a string and one to pluck.</p>'
       : '<p><b>Chords:</b> point with your ' + (S.lefty ? 'right' : 'left') + '-side hand at a chord on the ' + (S.lefty ? 'right' : 'left') + '. <b>Strum:</b> sweep your other hand’s fingers up or down across the six strings. Each string sounds in the order your fingers cross it, like a real strum.</p>' +
-        '<p>Try “Power chords” with the Electric sound. On a touch screen, tap a chord and swipe across the strings.</p>';
+        '<p><b>Strumming hand:</b> <b>pinch</b> thumb and index as if holding a pick for a bright, clicky pick strum; <b>open fingers</b> for a softer finger strum; a <b>fist</b> swept across the strings is a palm mute, the chugging rock rhythm. Down-strums are fuller; up-strums are lighter and catch the treble strings.</p>' +
+        '<p><b>Chord hand:</b> <b>shake</b> it gently for vibrato; show an <b>open palm</b> to silence the strings. Changing chord stops the old notes, as lifting your fingers would. <b>🤘 Rock sign:</b> hold it to switch to electric overdrive, and again to switch back.</p>' +
+        '<p>Try “Power chords” with palm mutes. On a touch screen, tap a chord and swipe across the strings.</p>';
   }
   function fillSelects() {
     var sc = $('scale'); Object.keys(SCALES).forEach(function (k) { var o = document.createElement('option'); o.value = k; o.textContent = SCALES[k].name; sc.appendChild(o); });
@@ -1186,6 +1442,7 @@
     feed: function (dets, t) { processHands(dets, t || performance.now()); }, hold: function (v) { testHold = v; }, setSize: setSize,
     get hands() { return hands; }, get strings() { return strings; }, get strum() { return strum; }, get live() { return live; },
     get chord() { return CHORD_SETS[S.chords][chordIdx]; }, get keys() { return keys; }, get keySurf() { return keySurf; }, get pads() { return pads; }, get tpads() { return tpads; }, get geVoice() { return geVoice; }, get ther() { return therState; }, setMode: setMode, get smp() { return Object.keys(smpCache); }, stats: stats, S: S, get human() { return human; }, get engine() { return engine; },
+    get fx() { return fx; }, get grab() { return grab; }, get vib() { return vibCents; }, get level() { return level; }, get voiceCount() { return voices.length; }, get ripples() { return ripples; },
     lengthToMidi: lengthToMidi, initAudio: initAudio, ksBuffer: function (f, u, v) { initAudio(); return ksBuffer(f, u, v); }, get ac() { return ac; }
   };
 })();
