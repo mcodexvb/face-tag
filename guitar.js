@@ -9,7 +9,7 @@
   var CDN_MODELS = 'https://cdn.jsdelivr.net/npm/@vladmandic/human-models@3.0.4/models/';
   var MODELS = location.protocol === 'file:' ? CDN_MODELS : './models/';
   var Q = new URLSearchParams(location.search), FORCE_BACKEND = Q.get('backend'), WASM_PATH = Q.get('wasm');   // for testing
-  var MP_PATH = 'lib/mediapipe-hands/', VERSION = '11';
+  var MP_PATH = 'lib/mediapipe-hands/', VERSION = '12';
 
   var DEFAULTS = { mode: 'strings', tone: 'acoustic', scale: 'minpent', key: 9, names: 'western', chords: 'pop',
                    inst: 'guitar', snap: true, skeleton: true, reverb: true, lefty: false, quality: 'full', keys: 'piano', octave: 48, sustain: false };
