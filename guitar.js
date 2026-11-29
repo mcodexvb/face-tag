@@ -401,36 +401,45 @@
     if (!muted && !s.strum) labels.push({ x: x, y: y, text: noteName(s.midi), t0: now, hue: hue });
     stats.plucks++; return true;
   }
-  /* The pull-and-let-go pluck: a pinched string follows the fingers; released, it snaps back and sounds. */
-  function grabOffset(g) {
-    var s = g.s, dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], l = Math.hypot(dx, dy) || 1;
-    return clamp(((g.p[0] - s.a[0]) * -dy + (g.p[1] - s.a[1]) * dx) / l, -0.12 * DIAG, 0.12 * DIAG);
+  /* New strings start small: both hands pinch with the two pinch points close together, then pull apart.
+     An existing string is changed by pinching one end and holding it: the length, and so the pitch, follows live. */
+  var START = 0.1 * DIAG, END_R = 0.055 * DIAG, liveBlocked = false;
+  function endHit(p, skip) {
+    var best = null;
+    strings.forEach(function (s) { ['a', 'b'].forEach(function (e) { var d = dist(p, s[e]); if (d < END_R && (!best || d < best.d)) best = { s: s, e: e, d: d }; }); });
+    return best;
+  }
+  function moveEnd(g, p, now) {
+    var s = g.s; s[g.e] = [clamp(p[0], 0, W), clamp(p[1], 0, H)];
+    s.len = dist(s.a, s.b); var m = lengthToMidi(s.len);
+    if (m !== s.midi) { s.midi = m; g.moved = true; }
+    therSet(s.midi, 0.8);                                                 // a held, gliding note that tracks the length
+    s.born = s.born || now;
+  }
+  function endGrab(now) {
+    var g = grab; grab = null; if (!g) return; therOff();
+    if (strings.indexOf(g.s) < 0) return;
+    if (g.s.len < 0.04 * DIAG) { removeString(g.s); return; }              // bring the two ends together to take a string away
+    pluck(g.s, 0.5, 0.6, now, true);
   }
   function interactStrings(now) {
     var pin = hands.filter(function (h) { return h.pinch; }).sort(function (a, b) { return a.pp[0] - b.pp[0]; });
-    var src = { live: live }, PULL = 0.014 * DIAG;
-    if (pin.length >= 2) { makeLive(pin[0].pp, pin[pin.length - 1].pp, now, src); live = src.live; holdDel = null; grab = null; return; }
-    if (live) { commit(live, now); live = null; }
-    if (pin.length === 1) {
-      var h1 = pin[0], p = h1.pp;
-      if (!grab || strings.indexOf(grab.s) < 0) {
-        var best = null;
-        strings.forEach(function (s) { var r = segDist(p, s.a, s.b); if (r.u > 0.08 && r.u < 0.92 && r.d < 0.035 * DIAG && (!best || r.d < best.d)) best = { s: s, d: r.d, u: r.u }; });
-        grab = best ? { s: best.s, u: best.u, t0: now, hand: h1.id, p: p, d: 0, max: 0 } : null;
-        if (grab) damp(grab.s, now, 0.02);                              // fingers on the string stop it ringing
-      }
-      if (grab && grab.hand === h1.id) {
-        grab.p = p; grab.d = grabOffset(grab); grab.max = Math.max(grab.max, Math.abs(grab.d));
-        holdDel = grab.max < PULL ? { s: grab.s, t0: grab.t0, p: p } : null;
-        if (holdDel && now - grab.t0 > 800) { removeString(grab.s); grab = null; holdDel = null; }
-      }
-    } else {
-      if (grab && grab.max >= PULL && strings.indexOf(grab.s) >= 0) {
-        var g = grab, vel = clamp(Math.abs(g.d) / (0.07 * DIAG), 0.25, 1);
-        pluck(g.s, clamp(g.u, 0.08, 0.92), vel, now, true, 'snap');
-        fx.snap.push({ s: g.s, u: g.u, d: g.d, t0: now });
-      }
-      grab = null; holdDel = null;
+    if (pin.length < 2) liveBlocked = false;
+    if (grab) {
+      var gh = hands.filter(function (h) { return h.id === grab.hand && h.pinch; })[0];
+      if (gh && strings.indexOf(grab.s) >= 0) { moveEnd(grab, gh.pp, now); return; }
+      endGrab(now);
+    }
+    if (live && pin.length < 2) { commit(live, now); live = null; return; }
+    if (pin.length >= 2) {
+      var p0 = pin[0].pp, p1 = pin[pin.length - 1].pp;
+      if (live) { var src = { live: live }; makeLive(p0, p1, now, src); live = src.live; return; }
+      if (!liveBlocked && dist(p0, p1) <= START && !endHit(p0) && !endHit(p1)) { var s2 = { live: null }; makeLive(p0, p1, now, s2); live = s2.live; return; }
+      liveBlocked = true;                                                 // pinches that began far apart make no string
+    }
+    for (var i = 0; i < pin.length; i++) {
+      var eh = endHit(pin[i].pp);
+      if (eh) { grab = { s: eh.s, e: eh.e, hand: pin[i].id, moved: false }; damp(eh.s, now, 0.02); moveEnd(grab, pin[i].pp, now); return; }
     }
   }
   /* A fist swept through strings silences them. */
@@ -1083,10 +1092,6 @@
      sin(kπp)/k² for a pluck at p, so a pluck near the end sounds and looks brighter. */
   function stringPath(s, now) {
     var n = 36, dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], l = Math.hypot(dx, dy) || 1, nx = -dy / l, ny = dx / l, pts = [], act = false;
-    if (grab && grab.s === s) {                                            // pulled by a pinch: two straight segments to the fingers
-      for (var gi = 0; gi <= n; gi++) { var gu = gi / n, w = gu < grab.u ? gu / grab.u : (1 - gu) / (1 - grab.u); pts.push([s.a[0] + dx * gu + nx * grab.d * w, s.a[1] + dy * gu + ny * grab.d * w]); }
-      return { pts: pts, act: true };
-    }
     var vs = s.vib.filter(function (v) { return now - v.t0 < 2500; }); s.vib = vs;
     for (var i = 0; i <= n; i++) {
       var u = i / n, d = 0;
@@ -1108,7 +1113,7 @@
     ctx.strokeStyle = 'hsla(' + hue + ',' + sat + '%,' + (72 + 18 * flash) + '%,' + 0.95 * born + ')'; ctx.lineWidth = (s.gauge || 2.2) * k; strokePath(sp.pts);
     if (!s.strum) {
       ctx.fillStyle = 'rgba(255,255,255,.9)';
-      [s.a, s.b].forEach(function (p) { ctx.beginPath(); ctx.arc(p[0], p[1], 3.5 * k, 0, 6.283); ctx.fill(); });
+      [['a', s.a], ['b', s.b]].forEach(function (q) { var held = grab && grab.s === s && grab.e === q[0]; ctx.beginPath(); ctx.arc(q[1][0], q[1][1], (held ? 9 : 5) * k, 0, 6.283); ctx.fill(); if (!held) { ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1.2 * k; ctx.beginPath(); ctx.arc(q[1][0], q[1][1], 12 * k, 0, 6.283); ctx.stroke(); } });
       var m = mid(s.a, s.b); ctx.font = '600 ' + 12 * k + 'px system-ui,sans-serif'; ctx.fillStyle = 'hsla(' + hue + ',80%,80%,.7)'; ctx.textAlign = 'center';
       ctx.fillText(noteName(s.midi), m[0], m[1] - 12 * k);
     }
@@ -1309,9 +1314,10 @@
     if (S.mode === 'theremin') return any ? 'Raise the ' + (S.lefty ? 'left' : 'right') + '-side hand for higher notes; the other hand sets the volume.' : 'Show your hands to the camera.';
     if (S.mode === 'strum') return hands.length ? 'Point at a chord with one hand. Strum with the other: pinch for a pick, a fist for palm mute.' : 'Show both hands to the camera.';
     if (!seenHands().length) return 'Show your hands to the camera, palms facing it, in good light.';
-    if (live) return 'Pull apart to stretch, open your fingers to place the string.';
-    if (!strings.length) return 'Pinch thumb and index on both hands, then pull apart.';
-    return 'Sweep a fingertip through a string, or pinch it, pull and let go. A fist mutes; pinch and hold still to delete.';
+    if (live) return 'Pull your hands apart, then let go.';
+    if (grab) return 'Move your hand to change the length. The pitch follows.';
+    if (!strings.length) return 'Pinch thumb and index on both hands, touching close together, then pull apart.';
+    return 'Sweep a fingertip through a string. Pinch a string\u2019s end and move it to change the pitch. A fist mutes.';
   }
   async function detectLoop(g) {
     while (running && g === gen) {
@@ -1398,10 +1404,9 @@
     };
     if (HELP[S.mode]) { h.innerHTML = HELP[S.mode]; return; }
     h.innerHTML = S.mode === 'strings'
-      ? '<p><b>Make a string:</b> pinch thumb and index finger on both hands, then pull your hands apart. A ruler shows the note. Open your fingers to leave the string in the air.</p>' +
+      ? '<p><b>Make a string:</b> pinch thumb and index finger on both hands and bring the two pinches close together, touching. Pull your hands apart and open your fingers to leave the string in the air. A ruler shows the note.</p>' +
         '<p><b>Play:</b> sweep a fingertip through a string. A faster sweep plays louder, and plucking near the end sounds brighter. Shorter strings play higher notes, as on a real string.</p>' +
-        '<p><b>Pull and let go:</b> pinch a string with one hand, pull it aside and open your fingers. It snaps back and sounds; the further you pull, the louder. <b>Mute:</b> sweep a fist through ringing strings to silence them.</p>' +
-        '<p><b>Delete:</b> pinch one string and hold still for a moment. <b>🤘 Rock sign:</b> hold it to switch to electric overdrive, and again to switch back. On a touch screen, use two fingers to stretch a string and one to pluck.</p>'
+        '<p><b>Change the length:</b> pinch one end of a string and hold it. Move your hand and the pitch follows live; let go and the string sounds. Bring its two ends together to delete it. <b>Mute:</b> sweep a fist through ringing strings. <b>🤘 Rock sign:</b> hold it to switch to electric overdrive, and again to switch back. On a touch screen, use two fingers to stretch a string and one to pluck.</p>'
       : '<p><b>Chords:</b> point with your ' + (S.lefty ? 'right' : 'left') + '-side hand at a chord on the ' + (S.lefty ? 'right' : 'left') + '. <b>Strum:</b> sweep your other hand’s fingers up or down across the six strings. Each string sounds in the order your fingers cross it, like a real strum.</p>' +
         '<p><b>Strumming hand:</b> <b>pinch</b> thumb and index as if holding a pick for a bright, clicky pick strum; <b>open fingers</b> for a softer finger strum; a <b>fist</b> swept across the strings is a palm mute, the chugging rock rhythm. Down-strums are fuller; up-strums are lighter and catch the treble strings.</p>' +
         '<p><b>Chord hand:</b> <b>shake</b> it gently for vibrato; show an <b>open palm</b> to silence the strings. Changing chord stops the old notes, as lifting your fingers would. <b>🤘 Rock sign:</b> hold it to switch to electric overdrive, and again to switch back.</p>' +
