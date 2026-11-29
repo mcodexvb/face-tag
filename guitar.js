@@ -384,7 +384,7 @@
     strings.push(s); stats.made++;
     while (strings.length > MAX_STRINGS) { burst(strings[0], 18); strings.shift(); }
     pluck(s, 0.5, 0.55, now, true);
-    openMenu(s, 'inst', now); menu.isNew = true;
+    if (!menu) { openMenu(s, 'inst', now); menu.isNew = true; }
     return s;
   }
   /* style: 'pick' (bright, near the bridge, with a click), 'palm' (palm-muted), 'finger' or 'snap' (a pulled string let go). */
@@ -432,11 +432,16 @@
     if (pin.length < 2) liveBlocked = false;
     hands.forEach(function (h) { if (!h.pinch) h.dotDone = false; });
     if (grab) {
-      var gh = hands.filter(function (h) { return h.id === grab.hand && h.pinch; })[0];
-      if (gh && strings.indexOf(grab.s) >= 0) { moveEnd(grab, gh.pp, now); return; }
+      var gh = hands.filter(function (h) { return h.id === grab.hand; })[0];
+      if (gh && strings.indexOf(grab.s) >= 0) {
+        if (gh.pinch) { grab.lost = 0; moveEnd(grab, gh.pp, now); return; }
+        if (!grab.lost) grab.lost = now;
+        if (now - grab.lost < 260) return;                               // a one-frame drop-out of the pinch must not let go
+      }
       endGrab(now);
     }
-    if (live && pin.length < 2) { commit(live, now); live = null; return; }
+    if (live && pin.length < 2) { if (!live.lostAt) live.lostAt = now; if (now - live.lostAt < 220) return; commit(live, now); live = null; return; }
+    if (live) live.lostAt = 0;
     if (pin.length >= 2) {
       var p0 = pin[0].pp, p1 = pin[pin.length - 1].pp;
       if (live) { var src = { live: live }; makeLive(p0, p1, now, src); live = src.live; return; }
@@ -445,7 +450,7 @@
     }
     for (var i = 0; i < pin.length; i++) {
       var hp = pin[i];
-      if (now - hp.poseAt < 200 && !hp.dotDone) {
+      if (now - hp.poseAt > 300 && now - hp.poseAt < 1200 && !hp.dotDone) {
         hp.dotDone = true;
         var ds = strings.filter(function (s) { return dist(hp.pp, mid(s.a, s.b)) < 0.045 * DIAG; })[0];
         if (ds) { openMenu(ds, 'inst', now); return; }
@@ -1456,7 +1461,8 @@
   }
   function interactMenu(now) {
     if (!menu) return;
-    if (now - menu.t0 > 20000) { menu = null; return; }
+    var seen = hands.filter(function (h) { return h.hits >= 2; }).length; if (seen) menu.seen = now;
+    if (now - menu.t0 > 9000 || (!seen && now - (menu.seen || menu.t0) > 2500)) { menu = null; return; }
     hands.forEach(function (h) {
       var tip = h.pts[8], hit = menuHit(tip), pinchHit = h.pinch ? menuHit(h.pp) : null;
       if (h.pinch && !h.mpin && now - menu.t0 > 350 && pinchHit) { menuPick(pinchHit, now); h.mpin = true; return; }
@@ -1469,7 +1475,7 @@
   }
   function drawMenu(now, k) {
     if (!menu) return;
-    ctx.save(); ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = 'rgba(4,6,10,.5)'; ctx.fillRect(0, 0, W, H);
+    ctx.save(); ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = clamp((now - menu.t0) / 250, 0, 1); ctx.fillStyle = 'rgba(4,6,10,.32)'; ctx.fillRect(0, 0, W, H);
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     function ring(it, c, r) {
       Object.keys(menu.dw).forEach(function (id) { var d = menu.dw[id]; if (d.id !== it.id) return; ctx.strokeStyle = '#3ddc97'; ctx.lineWidth = 4 * k; ctx.beginPath(); ctx.arc(c[0], c[1], r, -Math.PI / 2, -Math.PI / 2 + clamp((now - d.t) / 800, 0, 1) * 6.283); ctx.stroke(); });
