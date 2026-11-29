@@ -90,7 +90,7 @@
   }
 
   /* ================= sound: Karplus-Strong plucked string ================= */
-  var ac = null, toneIn, shaper, lp, body, body2, master, comp, wet, recDest, analyser, levelBuf, chorusG, bufCache = {}, cacheKeys = [], voices = [], level = 0;
+  var ac = null, toneIn, shaper, lp, body, body2, master, comp, lim, outClip, wet, recDest, analyser, levelBuf, chorusG, bufCache = {}, cacheKeys = [], voices = [], level = 0;
   function initAudio() {
     if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
     var AC = window.AudioContext || window.webkitAudioContext; if (!AC) { toast('This browser has no Web Audio.'); return; }
@@ -99,7 +99,7 @@
     body = ac.createBiquadFilter(); body.type = 'peaking'; body.frequency.value = 110; body.Q.value = 1.1;
     body2 = ac.createBiquadFilter(); body2.type = 'peaking'; body2.frequency.value = 230; body2.Q.value = 1.6;   // the top plate's first mode: a wooden, boxy warmth
     lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 0.7;
-    master = ac.createGain(); master.gain.value = 0.85;
+    master = ac.createGain(); master.gain.value = 0.6;                  // headroom: six notes plus reverb add up; the limiter after the compressor adds make-up gain
     comp = ac.createDynamicsCompressor(); comp.threshold.value = -16; comp.knee.value = 10; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.25;
     var conv = ac.createConvolver(); conv.buffer = impulse(2.4); wet = ac.createGain();
     toneIn.connect(shaper); shaper.connect(body); body.connect(body2); body2.connect(lp); lp.connect(master);
@@ -108,8 +108,13 @@
     chD.delayTime.value = 0.012; chL.frequency.value = 0.55; chA.gain.value = 0.0022; chL.connect(chA); chA.connect(chD.delayTime); chL.start();
     lp.connect(chD); chD.connect(chorusG); chorusG.connect(master);
     analyser = ac.createAnalyser(); analyser.fftSize = 512; levelBuf = new Float32Array(analyser.fftSize);
-    master.connect(comp); master.connect(conv); conv.connect(wet); wet.connect(comp); comp.connect(ac.destination); comp.connect(analyser);
-    try { recDest = ac.createMediaStreamDestination(); comp.connect(recDest); } catch (e) { recDest = null; }
+    master.connect(comp); master.connect(conv); conv.connect(wet); wet.connect(comp);
+    // Last stage: a fast limiter catches peaks, then a soft clipper rounds off what is left, so the output can never
+    // exceed full scale. A DAC that clips hard is what makes a loud strum crackle.
+    lim = ac.createDynamicsCompressor(); lim.threshold.value = -4; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.09;
+    var pre = ac.createGain(); pre.gain.value = 0.5; outClip = ac.createWaveShaper(); outClip.curve = softClipCurve(); outClip.oversample = '2x';
+    comp.connect(lim); lim.connect(pre); pre.connect(outClip); outClip.connect(ac.destination); outClip.connect(analyser);
+    try { recDest = ac.createMediaStreamDestination(); outClip.connect(recDest); } catch (e) { recDest = null; }
     applyTone();
     if (ac.state === 'suspended') ac.resume();
     prewarm(); preloadDrums(); preloadPiano(); Object.keys(TABLA).forEach(tablaBuffer);
@@ -122,6 +127,13 @@
   function driveCurve(k) {
     var n = 2048, c = new Float32Array(n);
     for (var i = 0; i < n; i++) { var x = i * 2 / n - 1; c[i] = Math.tanh(k * x) / Math.tanh(k); }
+    return c;
+  }
+  /* Linear up to 0.7 of full scale, then bends smoothly towards 0.98. The input is halved first (pre gain 0.5), so the
+     curve covers inputs up to twice full scale and a WaveShaper never has to clamp. */
+  function softClipCurve() {
+    var n = 4097, c = new Float32Array(n), knee = 0.7, room = 0.28;
+    for (var i = 0; i < n; i++) { var x = (i * 2 / (n - 1) - 1) * 2, a = Math.abs(x), y = a < knee ? a : knee + room * Math.tanh((a - knee) / room); c[i] = x < 0 ? -y : y; }
     return c;
   }
   function applyTone() {
@@ -182,8 +194,11 @@
     if (opt.pick) noiseHit(toneIn, now, 'bandpass', 2800 + 1600 * vel, 1.1, 0.05 + 0.1 * vel, 0.014);           // the pick leaving the string
     if (opt.palm) noiseHit(toneIn, now, 'lowpass', 260, 0.8, 0.12 + 0.18 * vel, 0.05);                         // the palm's thump
     var v = { src: src, gn: gn, t0: now, midi: midi };
-    voices.push(src); src.onended = function () { var k = voices.indexOf(src); if (k >= 0) voices.splice(k, 1); };
-    while (voices.length > 28) { try { voices.shift().stop(); } catch (e) {} }
+    src._gn = gn; voices.push(src); src.onended = function () { var k = voices.indexOf(src); if (k >= 0) voices.splice(k, 1); };
+    while (voices.length > 28) {
+      var old = voices.shift();
+      try { var t1 = ac.currentTime; old._gn.gain.cancelScheduledValues(t1); old._gn.gain.setValueAtTime(old._gn.gain.value, t1); old._gn.gain.setTargetAtTime(0, t1, 0.02); old.stop(t1 + 0.2); } catch (e) { try { old.stop(); } catch (e2) {} }
+    }
     stats.plays++;
     return v;
   }
